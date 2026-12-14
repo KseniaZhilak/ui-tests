@@ -7,11 +7,16 @@ import io.qa.ui.component.pagination.PaginationComponent;
 import io.qa.ui.component.table.RowCells;
 import io.qa.ui.component.table.SortDirection;
 import io.qa.ui.component.table.TableComponent;
+import io.qa.ui.component.upload.FileUploadComponent;
+import io.qa.ui.component.upload.UploadResult;
 import io.qa.ui.core.browser.Navigator;
 import io.qa.ui.core.ui.ByTestId;
 import io.qa.ui.core.ui.UiFormats;
+import io.qa.ui.core.xlsx.XlsxReader;
+import io.qa.ui.core.xlsx.XlsxTable;
 import io.qameta.allure.Step;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -30,11 +35,13 @@ public final class OrdersPage {
     private final TableComponent<OrderRow> table;
     private final PaginationComponent pagination;
     private final OrdersFilters filters;
+    private final FileUploadComponent importForm;
 
     private OrdersPage() {
         this.table = new TableComponent<>(root.$(ByTestId.css("orders-table")), OrdersPage::toRow);
         this.pagination = new PaginationComponent(root.$(ByTestId.css("pagination")));
         this.filters = new OrdersFilters(root.$(ByTestId.css("filter-bar")));
+        this.importForm = new FileUploadComponent(root.$(ByTestId.css("orders-import")));
     }
 
     @Step("Открыть реестр заказов")
@@ -86,6 +93,17 @@ public final class OrdersPage {
         }
         table.awaitRefreshAfter(() -> pagination.setPageSize(size));
         return this;
+    }
+
+    @Step("Загрузить файл импорта заказов {file}")
+    public UploadResult importOrders(Path file) {
+        return importForm.upload(file);
+    }
+
+    /** Файл с ошибками последней загрузки: скачан, приложен к отчёту и прочитан. */
+    @Step("Скачать файл с ошибками импорта заказов")
+    public XlsxTable downloadImportErrors() {
+        return XlsxReader.read(importForm.downloadErrorReport());
     }
 
     public List<OrderRow> visibleOrders() {

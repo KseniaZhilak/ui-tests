@@ -54,6 +54,19 @@ public interface FrameworkConfig extends Config {
     @DefaultValue("15000")
     long tableRefreshTimeoutMs();
 
+    /** Сколько ждать ответа на загрузку файла: обработка импорта бывает дольше обычных действий. */
+    @Key("upload.timeout.ms")
+    @DefaultValue("30000")
+    long uploadTimeoutMs();
+
+    /**
+     * Как Selenide скачивает файлы: HTTPGET — повторный GET по href ссылки с cookie браузера
+     * (работает и локально, и в Selenoid); CDP/FOLDER — если файл отдаётся не обычной ссылкой (blob, POST).
+     */
+    @Key("download.mode")
+    @DefaultValue("HTTPGET")
+    String downloadMode();
+
     @Key("DB_URL")
     String dbUrl();
 

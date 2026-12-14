@@ -1,6 +1,7 @@
 package io.qa.ui.core.browser;
 
 import com.codeborne.selenide.Configuration;
+import com.codeborne.selenide.FileDownloadMode;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.WebDriverRunner;
 import io.qa.ui.core.config.ConfigProvider;
@@ -11,6 +12,7 @@ import org.openqa.selenium.logging.LogType;
 import org.openqa.selenium.logging.LoggingPreferences;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
@@ -35,6 +37,8 @@ public final class BrowserLifecycle {
         Configuration.timeout = config.timeoutMs();
         Configuration.pageLoadTimeout = config.timeoutMs() * 5;
         Configuration.reportsFolder = "build/reports/selenide";
+        Configuration.downloadsFolder = "build/downloads";
+        Configuration.fileDownload = FileDownloadMode.valueOf(config.downloadMode().toUpperCase(Locale.ROOT));
         Configuration.browserCapabilities = capabilities(config);
 
         if (!config.remoteUrl().isBlank()) {

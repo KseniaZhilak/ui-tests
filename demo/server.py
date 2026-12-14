@@ -4,15 +4,22 @@
 
 Реализует ровно тот контракт data-testid, который описан в README:
 страницы /orders и /users, фильтры, таблица с data-render-id, пагинация,
-а также backdoor-API подготовки данных (/api/test-data/orders).
+backdoor-API подготовки данных (/api/test-data/orders) и импорт заказов
+из .xlsx с отдачей файла ошибок (/api/orders/import).
 
 Запуск: python3 demo/server.py [порт]   (по умолчанию 8080)
 Зависимостей нет — только стандартная библиотека Python 3.9+.
 """
+import io
 import json
 import random
+import re
 import sys
 import threading
+import uuid
+import zipfile
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -126,6 +133,180 @@ def query_users(q):
     return paginate(rows, q)
 
 
+# ---------------------------------------------------------------- импорт xlsx
+# Минимальная работа с .xlsx без сторонних библиотек: xlsx — это zip с XML внутри.
+
+IMPORT_HEADERS = ["Номер", "Клиент", "Статус", "Сумма", "Дата создания"]
+ERROR_HEADER = "Ошибка"
+STATUS_BY_LABEL = {"Новый": "NEW", "Оплачен": "PAID", "Отгружен": "SHIPPED", "Отменён": "CANCELLED"}
+ERROR_REPORTS = {}
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+def column_index(ref):
+    letters = re.match(r"[A-Z]+", ref).group(0)
+    index = 0
+    for ch in letters:
+        index = index * 26 + (ord(ch) - 64)
+    return index - 1
+
+
+def read_xlsx(data):
+    """Первый лист -> список строк (каждая — список текстовых/числовых значений)."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ElementTree.fromstring(z.read("xl/sharedStrings.xml")).findall("m:si", NS):
+                shared.append("".join(t.text or "" for t in si.iter("{%s}t" % NS["m"])))
+        sheet = ElementTree.fromstring(z.read("xl/worksheets/sheet1.xml"))
+    rows = []
+    for row in sheet.find("m:sheetData", NS).findall("m:row", NS):
+        values = {}
+        for c in row.findall("m:c", NS):
+            kind = c.get("t")
+            v = c.find("m:v", NS)
+            if kind == "s":
+                value = shared[int(v.text)]
+            elif kind == "inlineStr":
+                value = "".join(t.text or "" for t in c.iter("{%s}t" % NS["m"]))
+            elif v is None:
+                value = ""
+            elif kind in ("str", "b"):
+                value = v.text
+            else:
+                value = float(v.text)
+            values[column_index(c.get("r"))] = value
+        width = max(values) + 1 if values else 0
+        rows.append([values.get(i, "") for i in range(width)])
+    return rows
+
+
+def write_xlsx(rows):
+    """Список строк -> байты .xlsx (все ячейки — inline-строки)."""
+    def cell(ref, value):
+        return '<c r="%s" t="inlineStr"><is><t>%s</t></is></c>' % (ref, escape(str(value)))
+
+    def ref(r, c):
+        return chr(65 + c) + str(r + 1)
+
+    sheet_rows = "".join(
+        '<row r="%d">%s</row>' % (r + 1, "".join(cell(ref(r, c), v) for c, v in enumerate(row)))
+        for r, row in enumerate(rows))
+    files = {
+        "[Content_Types].xml":
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>',
+        "_rels/.rels":
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>',
+        "xl/workbook.xml":
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Ошибки" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels":
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>',
+        "xl/worksheets/sheet1.xml":
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData>%s</sheetData></worksheet>' % sheet_rows,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, content in files.items():
+            z.writestr(name, content.encode("utf-8"))
+    return buf.getvalue()
+
+
+def excel_date(value):
+    """Дата приходит числом (серийный номер Excel) — так её пишет POI при формате ячейки «дата»."""
+    if isinstance(value, float):
+        return (date(1899, 12, 30) + timedelta(days=int(value))).isoformat()
+    match = re.fullmatch(r"(\d{2})\.(\d{2})\.(\d{4})", str(value).strip())
+    if match:
+        return "%s-%s-%s" % (match.group(3), match.group(2), match.group(1))
+    raise ValueError("неверная дата «%s», ожидается дд.мм.гггг" % value)
+
+
+def text_value(value):
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def import_orders(data):
+    try:
+        rows = read_xlsx(data)
+    except Exception:
+        return {"status": "error", "message": "Файл не является корректным .xlsx"}
+    if not rows:
+        return {"status": "error", "message": "Файл пустой"}
+    headers = [text_value(h) for h in rows[0]]
+    missing = [h for h in IMPORT_HEADERS if h not in headers]
+    if missing:
+        return {"status": "error", "message": "Нет обязательных колонок: " + ", ".join(missing)}
+    idx = {h: headers.index(h) for h in IMPORT_HEADERS}
+
+    orders, failed = [], []
+    for row in rows[1:]:
+        row = row + [""] * (len(headers) - len(row))
+        if all(text_value(v) == "" for v in row):
+            continue
+        get = lambda h: row[idx[h]]
+        errors = []
+        number, customer = text_value(get("Номер")), text_value(get("Клиент"))
+        if not number:
+            errors.append("не заполнен номер")
+        if not customer:
+            errors.append("не заполнен клиент")
+        status = STATUS_BY_LABEL.get(text_value(get("Статус")))
+        if status is None:
+            errors.append("неизвестный статус «%s»" % text_value(get("Статус")))
+        total = get("Сумма")
+        if not isinstance(total, float):
+            try:
+                total = float(text_value(total).replace(",", "."))
+            except ValueError:
+                errors.append("сумма «%s» не является числом" % text_value(total))
+                total = None
+        if total is not None and total <= 0:
+            errors.append("сумма должна быть больше нуля")
+        try:
+            created = excel_date(get("Дата создания"))
+        except ValueError as e:
+            errors.append(str(e))
+            created = None
+        if errors:
+            shown = [text_value(v) for v in row[:len(headers)]]
+            if created:
+                shown[idx["Дата создания"]] = "%s.%s.%s" % tuple(reversed(created.split("-")))
+            failed.append(shown + ["; ".join(errors)])
+        else:
+            orders.append({"number": number, "customer": customer, "status": status,
+                           "total": round(total, 2), "createdAt": created})
+
+    if failed:
+        report_id = uuid.uuid4().hex[:12]
+        with LOCK:
+            ERROR_REPORTS[report_id] = write_xlsx([headers + [ERROR_HEADER]] + failed)
+        return {"status": "error",
+                "message": "Строк с ошибками: %d. Файл не загружен." % len(failed),
+                "reportUrl": "/api/orders/import/errors/%s.xlsx" % report_id}
+    with LOCK:
+        ORDERS.extend(orders)
+    return {"status": "success", "message": "Загружено заказов: %d" % len(orders)}
+
+
 PAGE_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -148,12 +329,24 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .empty { padding: 24px; color: #888; }
   .pagination { display: flex; gap: 12px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
   .pagination button[aria-current="page"] { font-weight: 700; text-decoration: underline; }
+  .import { margin: 12px 0; padding: 12px; border: 1px dashed #bbb; border-radius: 8px; }
+  .import [data-status="error"] { color: #b00020; }
+  .import [data-status="success"] { color: #1b7f3b; }
 </style>
 </head>
 <body>
 <nav><a href="/orders">Orders</a><a href="/users">Users</a></nav>
 <h1 id="title"></h1>
 <div data-testid="page-__PAGE__">
+  <div data-testid="__PAGE__-import" class="import" style="display:none">
+    <strong>Импорт из .xlsx</strong>
+    <input type="file" accept=".xlsx" data-testid="upload-input">
+    <button type="button" data-testid="upload-submit">Загрузить</button>
+    <div data-testid="upload-result" data-status="idle" style="display:none">
+      <span data-testid="upload-message"></span>
+      <a data-testid="upload-error-report" style="display:none">Скачать файл с ошибками</a>
+    </div>
+  </div>
   <div data-testid="filter-bar" class="filter-bar"></div>
   <div data-testid="__PAGE__-table" data-render-id="0">
     <div data-testid="table-loader" class="loader" style="display:none">Загрузка…</div>
@@ -411,7 +604,41 @@ document.querySelector('[data-testid="page-size"]').addEventListener('change', e
 });
 document.querySelector('[data-testid="page-prev"]').addEventListener('click', () => { state.page -= 1; load(); });
 document.querySelector('[data-testid="page-next"]').addEventListener('click', () => { state.page += 1; load(); });
+function setupImport() {
+  if (PAGE !== 'orders') { return; }
+  const box = document.querySelector('[data-testid="orders-import"]');
+  box.style.display = 'block';
+  const input = box.querySelector('[data-testid="upload-input"]');
+  const result = box.querySelector('[data-testid="upload-result"]');
+  const message = box.querySelector('[data-testid="upload-message"]');
+  const report = box.querySelector('[data-testid="upload-error-report"]');
+  box.querySelector('[data-testid="upload-submit"]').addEventListener('click', () => {
+    // Контракт: по нажатию статус сразу pending — тест ждёт смены на success|error
+    result.setAttribute('data-status', 'pending');
+    result.style.display = 'block';
+    message.textContent = 'Загрузка…';
+    report.style.display = 'none';
+    report.removeAttribute('href');
+    if (!input.files.length) {
+      result.setAttribute('data-status', 'error');
+      message.textContent = 'Файл не выбран';
+      return;
+    }
+    fetch('/api/orders/import', {method: 'POST', body: input.files[0]})
+      .then(r => r.json())
+      .then(data => setTimeout(() => {
+        message.textContent = data.message;
+        if (data.reportUrl) {
+          report.setAttribute('href', data.reportUrl);
+          report.style.display = 'inline';
+        }
+        result.setAttribute('data-status', data.status);
+      }, 300));
+  });
+}
+
 buildFilters();
+setupImport();
 renderHead();
 load();
 </script>
@@ -452,11 +679,29 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, query_orders(q))
         elif url.path == "/api/users":
             self._json(200, query_users(q))
+        elif url.path.startswith("/api/orders/import/errors/"):
+            report_id = url.path.rsplit("/", 1)[1].replace(".xlsx", "")
+            with LOCK:
+                content = ERROR_REPORTS.get(report_id)
+            if content is None:
+                self._json(404, {"error": "report not found"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", 'attachment; filename="orders-import-errors.xlsx"')
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
         else:
             self._json(404, {"error": "not found: " + url.path})
 
     def do_POST(self):
         url = urlparse(self.path)
+        if url.path == "/api/orders/import":
+            length = int(self.headers.get("Content-Length", "0"))
+            self._json(200, import_orders(self.rfile.read(length)))
+            return
         if url.path != "/api/test-data/orders":
             self._json(404, {"error": "not found: " + url.path})
             return

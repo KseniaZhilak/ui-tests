@@ -9,6 +9,7 @@ UI-тесты с проверками в БД без Spring.
 | Браузер | Selenide 7.16.0, Selenoid (CI) |
 | Конфигурация | Owner: `.env.dev` / `.env.ift` (адреса и БД стенда), переменные окружения |
 | База данных | PostgreSQL, MyBatis 3.5.16, HikariCP |
+| Файлы xlsx | Apache POI 5.2.5 (`poi`, `poi-ooxml`) |
 | Отчёты | Allure-адаптеры пишут `build/allure-results`, которые уходят в Allure TestOps |
 
 В архив включён демо-стенд (`demo/server.py`) — приложение, реализующее описанный ниже контракт
@@ -52,6 +53,10 @@ Gradle ставить не нужно: в проекте есть wrapper (`./gr
 | Таблица | `{name}-table` с атрибутом `data-render-id`, `table-loader`, `table-row[data-row-id]`, `cell-{column}`, `table-empty` |
 | Сортировка | `sort-{column}` с `aria-sort = none/ascending/descending` |
 | Пагинация | `pagination`, `page-number[data-page][aria-current]`, `page-prev`, `page-next`, `page-size` (`<select>`), `page-summary` («N–M из K») |
+| Загрузка файла | `{name}-import`, внутри — `upload-input` (`<input type=file>`), `upload-submit`, `upload-result[data-status]`, `upload-message`, `upload-error-report` (ссылка на файл с ошибками) |
+
+`upload-result` получает `data-status="pending"` сразу по нажатию `upload-submit` и меняет его на
+`success` или `error`, когда обработка закончена. Тест ждёт именно смены статуса, а не паузу.
 
 `data-render-id` равен `0`, пока первый рендер не завершён, и инкрементируется при каждой
 последующей перерисовке тела таблицы. На этом построено детерминированное ожидание
@@ -295,6 +300,63 @@ psql "postgresql://USER:PASSWORD@localhost:5432/DBNAME" -f src/test/resources/db
 Правила: в спеке нет SQL и JDBC — только методы DAO; данные, вставленные в БД, помечаются
 `runTag` и удаляются в `cleanupSpec` так же, как данные из backdoor-API.
 
+## Файлы xlsx: генерация для загрузки и скачанные ошибки
+
+Файл для загрузки строится из тех же сидов, что и backdoor-данные, поэтому ожидаемые значения
+в спеке берутся из сидов. Если загрузка падает с ошибкой, файл с ошибками скачивается, читается
+в таблицу и проверяется по строкам. И сгенерированный, и скачанный файлы прикладываются
+к Allure-отчёту целиком: их можно открыть в Excel прямо из отчёта.
+
+| Класс | Зачем |
+|---|---|
+| `core/xlsx/XlsxTable` | содержимое листа: заголовки + строки. Immutable, `withValue` / `withEmpty` / `withoutColumn` делают испорченную копию |
+| `core/xlsx/XlsxColumn<T>` | колонка файла: заголовок + значение из сида. Обычно enum на тип файла |
+| `core/xlsx/XlsxWriter` | пишет таблицу в `.xlsx` (`build/test-files/<имя>-<uuid>.xlsx`), числа и даты — ячейками нужного типа |
+| `core/xlsx/XlsxReader` | читает лист в `XlsxTable`; значения — текст, как его видит пользователь Excel (`15.01.2026`, `1234,5`) |
+| `component/upload/FileUploadComponent` | выбрать файл, отправить, дождаться `success`/`error`, скачать файл с ошибками |
+| `testdata/files/OrdersImportFile` | пример: файл импорта заказов и его колонки (`OrdersImportColumn`) |
+
+### Как использовать в спеке
+
+```groovy
+def file = OrdersImportFile.of(seeds)
+        .withValue(1, STATUS, "НЕСУЩЕСТВУЮЩИЙ СТАТУС")   // строки нумеруются с 0
+        .write("orders-import-invalid")
+
+def result = OrdersPage.open().importOrders(file)
+result.status() == UploadStatus.ERROR
+
+def errors = page.downloadImportErrors()                 // XlsxTable
+errors.column(NUMBER.header()) == [seeds[1].number()]
+```
+
+Примеры: `orders/OrdersImportSpec` (UI: успешный импорт, файл с ошибками, нет колонки) и
+`xlsx/XlsxFilesSpec` (сами утилиты, без браузера и стенда).
+
+### Скачивание
+
+Selenide кладёт скачанные файлы в `build/downloads`. Способ задаёт `download.mode`:
+
+| Значение | Когда |
+|---|---|
+| `HTTPGET` (по умолчанию) | ссылка с обычным `href`: Selenide повторяет GET с cookie браузера. Работает и локально, и в Selenoid |
+| `CDP` | файл отдаётся не ссылкой (blob, ответ на POST), Chrome |
+| `FOLDER` | то же, но через папку загрузок браузера; в Selenoid не подходит |
+
+Таймаут загрузки и скачивания — `upload.timeout.ms` (по умолчанию 30 с).
+
+### Как добавить новый тип файла за 2 шага
+
+1. `testdata/files/XxxColumn.java` — enum, `implements XlsxColumn<XxxSeed>`: заголовок + значение из сида.
+2. `testdata/files/XxxFile.java` — по образцу `OrdersImportFile`: `of(seeds)`, нужные `with*`, `write(name)`.
+
+На странице: поле `FileUploadComponent` на свой `{name}-import` и два метода с `@Step`, как
+`OrdersPage.importOrders` / `downloadImportErrors`.
+
+Правила: заголовки и формат значений колонок сверяются с шаблоном импорта приложения; тексты
+ошибок приложения в спеках не зашиваются, если это не предмет проверки, — проверяется, что
+причина указана у нужной строки.
+
 ## Правила код-ревью тестов (чек-лист)
 
 - [ ] В спеке нет селекторов, `$`, `Condition` — только вызовы PO и доменные типы.
@@ -321,12 +383,15 @@ src/main/java/io/qa/ui/
   component/table  — TableComponent<T>, RowMapper, RowCells, ColumnKey, SortDirection
   component/pagination — PaginationComponent, PageSize, PageSummary
   component/filter — sealed Filter<V> + TextFilter/SelectFilter/DateRangeFilter/ToggleFilter + FilterBar
+  component/upload — FileUploadComponent: загрузка файла, статус, скачивание файла с ошибками
+  core/xlsx        — XlsxTable, XlsxColumn, XlsxWriter, XlsxReader (Apache POI), XlsxFiles (пути, Allure)
   page/orders, page/users — две страницы с разным набором фильтров и колонок
   testdata         — билдеры сидов и backdoor-клиенты (предусловия НЕ через UI)
+  testdata/files   — файлы для загрузки: колонки и сборка из сидов (OrdersImportFile)
   db               — подключение к PostgreSQL (Db) и DAO по доменам (db/orders, db/users)
 src/main/resources/.env.dev, .env.ift — настройки стендов: адреса UI, API и БД (в git — с примерами значений)
 src/test/java/io/qa/ui/spock  — глобальный Spock-extension для артефактов падения
-src/test/groovy               — BaseSpec и спецификации (orders/ — UI, db/ — работа с БД)
+src/test/groovy               — BaseSpec и спецификации (orders/ — UI, db/ — работа с БД, xlsx/ — утилиты файлов)
 src/test/resources            — SpockConfig.groovy (параллелизм), регистрация extension
 src/test/resources/db         — DDL примерных таблиц для локального Postgres
 demo/                         — демо-стенд (SUT) для локального запуска

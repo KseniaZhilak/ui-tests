@@ -26,6 +26,7 @@ sourceSets {
 val allureVersion = "2.27.0"
 val jacksonVersion = "2.17.1"
 val mybatisVersion = "3.5.16"
+val poiVersion = "5.2.5"
 val aspectjAgent: Configuration by configurations.creating
 
 dependencies {
@@ -40,6 +41,10 @@ dependencies {
     implementation("org.mybatis:mybatis:$mybatisVersion")
     implementation("com.zaxxer:HikariCP:5.1.0")
     implementation("org.postgresql:postgresql:42.7.4")
+
+    // генерация и чтение .xlsx (файлы для загрузки и скачанные отчёты)
+    implementation("org.apache.poi:poi:$poiVersion")
+    implementation("org.apache.poi:poi-ooxml:$poiVersion")
 
     testImplementation("org.codehaus.groovy:groovy:3.0.21")
     testImplementation("org.spockframework:spock-core:2.3-groovy-3.0")
@@ -77,7 +82,8 @@ tasks.test {
     listOf(
         "env", "BASE_URL", "API_BASE_URL", "browser", "headless",
         "remote.url", "parallel", "parallel.threads", "selenoid.vnc", "selenoid.video",
-        "DB_URL", "DB_USER", "DB_PASSWORD", "DB_POOL_SIZE"
+        "DB_URL", "DB_USER", "DB_PASSWORD", "DB_POOL_SIZE",
+        "download.mode", "upload.timeout.ms"
     ).forEach { key -> System.getProperty(key)?.let { systemProperty(key, it) } }
 
     doFirst {

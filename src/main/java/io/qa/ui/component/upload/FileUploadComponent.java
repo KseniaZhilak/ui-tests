@@ -4,11 +4,11 @@ import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.DownloadOptions;
 import com.codeborne.selenide.SelenideElement;
 import io.qa.ui.core.config.ConfigProvider;
-import io.qa.ui.core.config.FrameworkConfig;
+import io.qa.ui.core.diagnostics.Attachments;
 import io.qa.ui.core.ui.UiComponent;
-import io.qa.ui.core.xlsx.XlsxFiles;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 
@@ -18,23 +18,25 @@ import static com.codeborne.selenide.Condition.exist;
 import static com.codeborne.selenide.Condition.visible;
 
 /**
- * Форма загрузки файла (импорт). Переиспользуемый компонент: страница передаёт только свой root.
+ * Форма загрузки файла (импорт). Не знает ни формата файла, ни страницы: страница передаёт
+ * свой root, тип файла определяет вызывающий код.
  *
  * <p>Контракт data-testid (внутри root):
  * <ul>
  *   <li>{@code upload-input} — {@code <input type="file">};</li>
  *   <li>{@code upload-submit} — кнопка отправки;</li>
  *   <li>{@code upload-result} с {@code data-status = pending | success | error}; по нажатию на
- *       «Загрузить» фронт сразу ставит {@code pending}, по окончании обработки — итоговый статус;</li>
+ *       «Загрузить» фронт сразу ставит {@code pending}, по окончании обработки — итоговый статус.
+ *       Без {@code pending} повторная загрузка на той же странице может прочитать прошлый результат;</li>
  *   <li>{@code upload-message} — текст результата;</li>
  *   <li>{@code upload-error-report} — ссылка на файл с ошибками (только при {@code error}).</li>
  * </ul>
  */
 public final class FileUploadComponent extends UiComponent {
 
-    private static final FrameworkConfig CONFIG = ConfigProvider.get();
+    private static final String DEFAULT_REPORT_EXTENSION = "xlsx";
 
-    private final Duration uploadTimeout = Duration.ofMillis(CONFIG.uploadTimeoutMs());
+    private final Duration uploadTimeout = Duration.ofMillis(ConfigProvider.get().uploadTimeoutMs());
 
     public FileUploadComponent(SelenideElement root) {
         super(root);
@@ -42,6 +44,9 @@ public final class FileUploadComponent extends UiComponent {
 
     /** Выбирает файл, отправляет и ждёт итогового статуса — не фиксированной паузы. */
     public UploadResult upload(Path file) {
+        if (!Files.isRegularFile(file)) {
+            throw new IllegalArgumentException("Файл для загрузки не найден: " + file.toAbsolutePath());
+        }
         inner("upload-input").as("поле выбора файла").should(exist).uploadFile(file.toFile());
         inner("upload-submit").as("кнопка «Загрузить»").shouldBe(visible, enabled).click();
 
@@ -50,21 +55,26 @@ public final class FileUploadComponent extends UiComponent {
                 .shouldHave(attributeMatching("data-status", "success|error"), uploadTimeout);
         return new UploadResult(
                 UploadStatus.fromAttribute(result.getAttribute("data-status")),
-                inner("upload-message").as("сообщение о результате загрузки").shouldBe(visible).getText());
+                inner("upload-message").as("сообщение о результате загрузки").getText().trim());
+    }
+
+    /** Скачивает файл с ошибками (.xlsx) и прикладывает его к Allure. */
+    public Path downloadErrorReport() {
+        return downloadErrorReport(DEFAULT_REPORT_EXTENSION);
     }
 
     /**
-     * Скачивает отчёт об ошибках загрузки и прикладывает его к Allure.
-     * Способ скачивания задаёт {@code download.mode} (см. FrameworkConfig).
+     * @param extension расширение файла с ошибками без точки ({@code "xlsx"}, {@code "csv"}):
+     *                  Selenide ждёт файл именно с ним и не примет, например, html-страницу ошибки
      */
-    public Path downloadErrorReport() {
+    public Path downloadErrorReport(String extension) {
         File file = inner("upload-error-report").as("ссылка «Скачать файл с ошибками»")
                 .shouldBe(visible)
                 .download(DownloadOptions.using(Configuration.fileDownload)
-                        .withExtension("xlsx")
+                        .withExtension(extension)
                         .withTimeout(uploadTimeout));
         Path path = file.toPath();
-        XlsxFiles.attach("Скачанный отчёт об ошибках: " + path.getFileName(), path);
+        Attachments.file("Скачанный файл с ошибками: " + path.getFileName(), path);
         return path;
     }
 }

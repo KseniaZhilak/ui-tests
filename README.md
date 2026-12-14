@@ -309,12 +309,17 @@ psql "postgresql://USER:PASSWORD@localhost:5432/DBNAME" -f src/test/resources/db
 
 | Класс | Зачем |
 |---|---|
-| `core/xlsx/XlsxTable` | содержимое листа: заголовки + строки. Immutable, `withValue` / `withEmpty` / `withoutColumn` делают испорченную копию |
 | `core/xlsx/XlsxColumn<T>` | колонка файла: заголовок + значение из сида. Обычно enum на тип файла |
-| `core/xlsx/XlsxWriter` | пишет таблицу в `.xlsx` (`build/test-files/<имя>-<uuid>.xlsx`), числа и даты — ячейками нужного типа |
-| `core/xlsx/XlsxReader` | читает лист в `XlsxTable`; значения — текст, как его видит пользователь Excel (`15.01.2026`, `1234,5`) |
-| `component/upload/FileUploadComponent` | выбрать файл, отправить, дождаться `success`/`error`, скачать файл с ошибками |
-| `testdata/files/OrdersImportFile` | пример: файл импорта заказов и его колонки (`OrdersImportColumn`) |
+| `core/xlsx/XlsxFile<T>` | файл для загрузки, общий для всех типов: `of(columns, seeds)`, испорченные копии (`withValue` / `withEmpty` / `withoutColumn` / `withHeader` / `withRow`), `inSheet`, `write(name)` |
+| `core/xlsx/XlsxTable` | содержимое листа; у прочитанного файла — поиск строки `rowWhere(колонка, значение)`, `column`, `rowsAsMaps` |
+| `core/xlsx/XlsxWriter` | пишет таблицу в `.xlsx`: числа, даты, BigDecimal с его знаками после запятой — ячейками нужного типа |
+| `core/xlsx/XlsxReader` | читает лист (по имени, с заголовками не в первой строке) в `XlsxTable`; значения — текст, как в Excel (`15.01.2026`, `1234,50`) |
+| `core/diagnostics/Attachments` | любой файл во вложения Allure; сгенерированный и скачанный файлы прикладываются автоматически |
+| `component/upload/FileUploadComponent` | выбрать файл, отправить, дождаться `success`/`error`, скачать файл с ошибками (`xlsx` или другое расширение) |
+| `testdata/files/OrdersImportFile` | пример: колонки импорта заказов (`OrdersImportColumn`) и `of(seeds)` |
+
+Защиты от тихой порчи данных: длинное число (ИНН, счёт), переданное числом, падает с подсказкой
+передать его строкой; строка другой ширины, чем заголовки, и двусмысленная колонка падают сразу.
 
 ### Как использовать в спеке
 
@@ -328,6 +333,7 @@ result.status() == UploadStatus.ERROR
 
 def errors = page.downloadImportErrors()                 // XlsxTable
 errors.column(NUMBER.header()) == [seeds[1].number()]
+errors.rowWhere(NUMBER.header(), seeds[1].number())[OrdersImportFile.ERROR_COLUMN].contains("статус")
 ```
 
 Примеры: `orders/OrdersImportSpec` (UI: успешный импорт, файл с ошибками, нет колонки) и
@@ -345,10 +351,14 @@ Selenide кладёт скачанные файлы в `build/downloads`. Спо
 
 Таймаут загрузки и скачивания — `upload.timeout.ms` (по умолчанию 30 с).
 
-### Как добавить новый тип файла за 2 шага
+### Как добавить новый тип файла
+
+Достаточно колонок — свой класс-обёртка не нужен, генерация, порча и запись уже в `XlsxFile`:
 
 1. `testdata/files/XxxColumn.java` — enum, `implements XlsxColumn<XxxSeed>`: заголовок + значение из сида.
-2. `testdata/files/XxxFile.java` — по образцу `OrdersImportFile`: `of(seeds)`, нужные `with*`, `write(name)`.
+   Идентификаторы, похожие на числа (ИНН, счёт, код с ведущими нулями), отдавайте строкой.
+2. По желанию — фабрика с говорящим именем, как `OrdersImportFile.of(seeds)`, и константы колонок,
+   которые добавляет приложение (например, колонка ошибки).
 
 На странице: поле `FileUploadComponent` на свой `{name}-import` и два метода с `@Step`, как
 `OrdersPage.importOrders` / `downloadImportErrors`.
@@ -379,15 +389,15 @@ src/main/java/io/qa/ui/
   core/config      — внешняя конфигурация (Owner): FrameworkConfig, выбор стенда в ConfigProvider
   core/browser     — жизненный цикл драйвера, Selenoid caps, навигация
   core/ui          — ByTestId, UiComponent (скоупинг), UiConditions, UiFormats
-  core/diagnostics — артефакты падения: скриншот, page source, console log
+  core/diagnostics — артефакты падения: скриншот, page source, console log; Attachments — файлы в Allure
   component/table  — TableComponent<T>, RowMapper, RowCells, ColumnKey, SortDirection
   component/pagination — PaginationComponent, PageSize, PageSummary
   component/filter — sealed Filter<V> + TextFilter/SelectFilter/DateRangeFilter/ToggleFilter + FilterBar
   component/upload — FileUploadComponent: загрузка файла, статус, скачивание файла с ошибками
-  core/xlsx        — XlsxTable, XlsxColumn, XlsxWriter, XlsxReader (Apache POI), XlsxFiles (пути, Allure)
+  core/xlsx        — XlsxFile, XlsxTable, XlsxColumn, XlsxWriter, XlsxReader (Apache POI), XlsxFiles (пути)
   page/orders, page/users — две страницы с разным набором фильтров и колонок
   testdata         — билдеры сидов и backdoor-клиенты (предусловия НЕ через UI)
-  testdata/files   — файлы для загрузки: колонки и сборка из сидов (OrdersImportFile)
+  testdata/files   — колонки файлов для загрузки и фабрики из сидов (OrdersImportFile)
   db               — подключение к PostgreSQL (Db) и DAO по доменам (db/orders, db/users)
 src/main/resources/.env.dev, .env.ift — настройки стендов: адреса UI, API и БД (в git — с примерами значений)
 src/test/java/io/qa/ui/spock  — глобальный Spock-extension для артефактов падения

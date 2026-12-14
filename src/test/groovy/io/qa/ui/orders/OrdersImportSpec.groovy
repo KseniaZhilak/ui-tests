@@ -78,10 +78,11 @@ class OrdersImportSpec extends BaseSpec {
         when: "скачан файл с ошибками"
         def errors = page.downloadImportErrors()
 
-        then: "в нём только испорченные строки, у каждой указана причина"
+        then: "в нём только испорченные строки, у каждой указана причина про испорченное поле"
         verifyAll {
             errors.column(NUMBER.header()) == [seeds[1].number(), seeds[2].number()]
-            errors.column(OrdersImportFile.ERROR_COLUMN).every { !it.isBlank() }
+            errors.rowWhere(NUMBER.header(), seeds[1].number())[OrdersImportFile.ERROR_COLUMN].contains("статус")
+            errors.rowWhere(NUMBER.header(), seeds[2].number())[OrdersImportFile.ERROR_COLUMN].contains("сумма")
         }
 
         and: "ни один заказ из файла не попал в реестр"
